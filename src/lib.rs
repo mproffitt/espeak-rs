@@ -8,6 +8,7 @@ use std::ffi;
 use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 pub type ESpeakResult<T> = Result<T, ESpeakError>;
 
@@ -75,6 +76,9 @@ static ESPEAKNG_INIT: Lazy<ESpeakResult<()>> = Lazy::new(|| {
     }
 });
 
+static CURRENT_VOICE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+static PHONEMIZER_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
 pub fn text_to_phonemes(
     text: &str,
     language: &str,
@@ -105,13 +109,27 @@ pub fn _text_to_phonemes(
     if let Err(ref e) = Lazy::force(&ESPEAKNG_INIT) {
         return Err(e.clone());
     }
-    let set_voice_res = unsafe { espeak_rs_sys::espeak_SetVoiceByName(rust_string_to_c(language)) };
-    if set_voice_res != espeak_rs_sys::espeak_ERROR_EE_OK {
-        return Err(ESpeakError(format!(
-            "Failed to set eSpeak-ng voice to: `{}` ",
-            language
-        )));
+
+    let _lock = PHONEMIZER_LOCK.lock().unwrap();
+
+    {
+        let mut current = CURRENT_VOICE.lock().unwrap();
+        if current.as_deref() != Some(language) {
+            let set_voice_res = unsafe { espeak_rs_sys::espeak_SetVoiceByName(rust_string_to_c(language)) };
+            if set_voice_res != espeak_rs_sys::espeak_ERROR_EE_OK {
+                return Err(ESpeakError(format!(
+                    "Failed to set eSpeak-ng voice to: `{}` ",
+                    language
+                )));
+            }
+            *current = Some(language.to_string());
+        }
     }
+
+    unsafe {
+        espeak_rs_sys::InitText(0);
+    }
+
     let calculated_phoneme_mode = match phoneme_separator {
         Some(c) => ((c as u32) << 8u32) | espeak_rs_sys::espeakINITIALIZE_PHONEME_IPA,
         None => espeak_rs_sys::espeakINITIALIZE_PHONEME_IPA,
@@ -121,13 +139,14 @@ pub fn _text_to_phonemes(
     let mut phonemes = String::new();
     let mut text_c_char = rust_string_to_c(text) as *const ffi::c_char;
     let text_c_char_ptr = std::ptr::addr_of_mut!(text_c_char);
-    let terminator: ffi::c_int = 0;
+    let mut terminator: ffi::c_int = 0;
     while !text_c_char.is_null() {
         let ph_str = unsafe {
-            let res = espeak_rs_sys::espeak_TextToPhonemes(
+            let res = espeak_rs_sys::espeak_TextToPhonemesWithTerminator(
                 text_c_char_ptr as _,
                 espeak_rs_sys::espeakCHARS_UTF8.try_into().unwrap(),
                 phoneme_mode,
+                &mut terminator,
             );
             FfiStr::from_raw(res)
         };
@@ -258,6 +277,38 @@ mod tests {
         let text = "Hello\nThere\nAnd\nWelcome";
         let phoneme_paragraphs = text_to_phonemes(text, "en-US", None, false, false)?;
         assert_eq!(phoneme_paragraphs.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_calls_for_same_voice_do_not_corrupt() -> ESpeakResult<()> {
+        let text1 = "Hello world.";
+        let text2 = "How are you?";
+        let expected1 = "həlˈoʊ wˈɜːld.";
+        let expected2 = "hˈaʊ ɑːɹ juː?";
+
+        let phonemes1 = text_to_phonemes(text1, "en-US", None, false, false)?.join("");
+        let phonemes2 = text_to_phonemes(text2, "en-US", None, false, false)?.join("");
+
+        assert_eq!(phonemes1, expected1);
+        assert_eq!(phonemes2, expected2);
+        Ok(())
+    }
+
+    #[test]
+    fn voice_change_triggers_setvoicebyname() -> ESpeakResult<()> {
+        let en_text = "Hello world.";
+        let ar_text = "مرحبا";
+
+        let en_phonemes = text_to_phonemes(en_text, "en-US", None, false, false)?;
+        assert!(!en_phonemes.is_empty());
+
+        let ar_phonemes = text_to_phonemes(ar_text, "ar", None, false, false)?;
+        assert!(!ar_phonemes.is_empty());
+
+        let en_phonemes2 = text_to_phonemes(en_text, "en-US", None, false, false)?;
+        assert!(!en_phonemes2.is_empty());
+
         Ok(())
     }
 }

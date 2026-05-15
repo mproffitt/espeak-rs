@@ -36,7 +36,8 @@ name = "espeak_rs"
 path = "src/lib.rs"
 
 [dependencies.espeak-rs-sys]
-version = "0.1.9"
+git = "https://github.com/mproffitt/espeak-rs-sys.git"
+branch = "main"
 
 [dependencies.ffi-support]
 version = "0.4.4"
